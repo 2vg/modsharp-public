@@ -38,6 +38,8 @@ public interface ISharedSystem
 
     ILoggerFactory GetLoggerFactory();
 
+    ILoggingManager GetLoggingManager();
+
     ITransmitManager GetTransmitManager();
 
     IFileManager GetFileManager();
@@ -55,4 +57,10 @@ public interface ISharedSystem
     ISharpModuleManager GetSharpModuleManager();
 
     IParticleManager GetParticleManager();
+
+    IAddonManager GetAddonManager();
+
+    IScriptManager GetScriptManager();
+
+    IPanoramaManager GetPanoramaManager();
 }
