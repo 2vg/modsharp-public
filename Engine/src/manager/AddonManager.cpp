@@ -45,9 +45,11 @@
 #include <string>
 
 extern void        AddonsResetClientCache(SteamId_t steamId);
-extern std::string AddonsPrepareRefresh(SteamId_t steamId, bool resetCache);
+extern std::string AddonsPrepareRefresh(CServerSideClient* pClient, bool resetCache);
 extern void        AddonsCancelRefresh(SteamId_t steamId);
+extern void        AddonsSetRefreshSending(bool sending);
 extern bool        AddonsUpdateAddon(uint64_t fileId, bool reloadMap);
+extern void        AddonsMarkAddonUpdated(uint64_t fileId);
 extern void        AddonsSetOptions(double clientTimeout, double connectionTimeout, double cacheDuration, bool debug);
 
 AddonManager g_AddonManager;
@@ -86,7 +88,6 @@ void AddonManager::DetectWorkshopMap(const CHostStateRequest* pRequest)
 {
     m_bOfficialWorkshopMap = false;
 
-    // follows MultiAddonManager: the workshop map is remembered across requests that do not name it
     if (const auto kv = pRequest->m_pKV; kv != nullptr)
     {
         if (std::string_view(kv->GetName()).starts_with("map_workshop"))
@@ -152,6 +153,11 @@ void AddonManager::ResetClientCache(SteamId_t steamId)
 bool AddonManager::UpdateAddon(uint64_t fileId, bool reloadMap)
 {
     return AddonsUpdateAddon(fileId, reloadMap);
+}
+
+void AddonManager::MarkAddonUpdated(uint64_t fileId)
+{
+    AddonsMarkAddonUpdated(fileId);
 }
 
 void AddonManager::SetOptions(double clientTimeout, double connectionTimeout, double cacheDuration, bool debug)
@@ -242,7 +248,7 @@ bool AddonManager::RefreshClient(SteamId_t steamId, bool resetCache)
         return false;
 
     // checked before preparing, resetCache clears the client's history
-    const auto addon = AddonsPrepareRefresh(steamId, resetCache);
+    const auto addon = AddonsPrepareRefresh(pTarget, resetCache);
     if (addon.empty())
         return false;
 
@@ -262,7 +268,9 @@ bool AddonManager::RefreshClient(SteamId_t steamId, bool resetCache)
     }
 
     // goes through our SendNetMessage detour, so the pending addon gets recorded
+    AddonsSetRefreshSending(true);
     const auto sent = pSendCall(pTarget->GetNetChannel(), pData, BUF_RELIABLE);
+    AddonsSetRefreshSending(false);
     delete pSignon; // virtual dtor frees the addon string and network ids
 
     if (!sent)

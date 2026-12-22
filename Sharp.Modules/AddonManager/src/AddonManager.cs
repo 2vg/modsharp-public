@@ -18,7 +18,7 @@
  * ============================================================================
  * Acknowledgements
  *
- * Feature set and behavior follow MultiAddonManager (Source2ZE/MultiAddonManager)
+ * Initially modelled on MultiAddonManager (Source2ZE/MultiAddonManager)
  * by xen, licensed under GPL-3.0.
  *
  *   https://github.com/Source2ZE/MultiAddonManager
@@ -59,13 +59,12 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
     private readonly List<ulong>                      _globalClientAddons = [];
     private readonly Dictionary<SteamID, List<ulong>> _clientAddons       = [];
 
-    private IConVar? _cvExtraAddons;
-    private IConVar? _cvClientExtraAddons;
-    private IConVar? _cvBlockDisconnectMessages;
-    private IConVar? _cvMountDownload;
-    private IConVar? _cvTimeout;
+    private IConVar? _cvList;
+    private IConVar? _cvClientList;
+    private IConVar? _cvHideReconnectMessages;
+    private IConVar? _cvUpdateOnMapStart;
+    private IConVar? _cvRedirectTimeout;
     private IConVar? _cvConnectionTimeout;
-    private IConVar? _cvCacheClients;
     private IConVar? _cvCacheDuration;
     private IConVar? _cvDebug;
     private bool     _syncingConVar;
@@ -104,55 +103,51 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
         var conVars = _sharedSystem.GetConVarManager();
 
-        _cvExtraAddons = conVars.CreateConVar("ms_extra_addons",
-                                              string.Join(',', _addons),
-                                              "Workshop IDs of extra server addons separated by commas, applied on the next map change");
+        _cvList = conVars.CreateConVar("ms_addon_list",
+                                       string.Join(',', _addons),
+                                       "Workshop IDs of server addons separated by commas, applied on the next map change");
 
         // after a hot reload the ConVar already exists and keeps its runtime value, it wins over core.json
-        if (_cvExtraAddons is not null)
+        if (_cvList is not null)
         {
-            OnExtraAddonsChanged(_cvExtraAddons);
+            OnListChanged(_cvList);
         }
 
-        _cvClientExtraAddons = conVars.CreateConVar("ms_client_extra_addons",
-                                                    string.Join(',', _globalClientAddons),
-                                                    "Workshop IDs of extra addons applied to all clients (download-only), separated by commas");
+        _cvClientList = conVars.CreateConVar("ms_addon_client_list",
+                                             string.Join(',', _globalClientAddons),
+                                             "Workshop IDs of download-only addons for every client, separated by commas");
 
         // after a hot reload the ConVar already exists and keeps its runtime value
-        if (_cvClientExtraAddons is not null)
+        if (_cvClientList is not null)
         {
-            OnClientExtraAddonsChanged(_cvClientExtraAddons);
+            OnClientListChanged(_cvClientList);
         }
 
-        _cvBlockDisconnectMessages = conVars.CreateConVar("ms_block_disconnect_messages",
-                                                          false,
-                                                          "Whether to block \"loop shutdown\" disconnect messages while clients reconnect for addons");
+        _cvHideReconnectMessages = conVars.CreateConVar("ms_addon_hide_reconnect_messages",
+                                                        false,
+                                                        "Whether to hide \"loop shutdown\" disconnect messages while clients reconnect for addons");
 
-        _cvMountDownload = conVars.CreateConVar("ms_addon_mount_download",
-                                                false,
-                                                "Whether to re-download (update) server addons on every map start even if installed");
+        _cvUpdateOnMapStart = conVars.CreateConVar("ms_addon_update_onmapstart",
+                                                   false,
+                                                   "Whether to re-download (update) server addons on every map start even if installed");
 
-        _cvTimeout = conVars.CreateConVar("ms_extra_addons_timeout",
-                                          10f,
-                                          "How long until clients are timed out in between connects for extra addons in seconds");
+        _cvRedirectTimeout = conVars.CreateConVar("ms_addon_redirect_timeout",
+                                                  10f,
+                                                  "Seconds from redirecting a client to an addon until it reconnects with it, 0 or less is unlimited");
 
         _cvConnectionTimeout = conVars.CreateConVar("ms_addon_connection_timeout",
                                                     30f,
                                                     "How long clients may keep reconnecting without accepting the first required addon (usually the current map) before being kicked, 0 disables");
 
-        // off by default: a cached rejoin gets every addon at once in ReplyConnection, which can lock up a client
-        // when one of them was updated in the meantime
-        _cvCacheClients = conVars.CreateConVar("ms_cache_clients_with_addons",
-                                               false,
-                                               "Whether to cache clients addon download list, this will prevent reconnects on mapchange/rejoin");
-
-        _cvCacheDuration = conVars.CreateConVar("ms_cache_clients_duration",
-                                                0f,
-                                                "How long to cache clients' downloaded addons list in seconds, pass 0 for forever");
+        // off by default: a cached rejoin gets the recorded addons in ReplyConnection without a redirect and the client only checks
+        // the first one, so another addon updated without MarkAddonUpdated or missing on the client stays stale or unmounted
+        _cvCacheDuration = conVars.CreateConVar("ms_addon_cache_duration",
+                                                -1f,
+                                                "Remember the addons a client downloaded, skipping their reconnects on rejoin and on map changes that need a new addon, until the client has been gone this many seconds, 0 forever, negative disables");
 
         _cvDebug = conVars.CreateConVar("ms_addon_debug", false, "Whether to print some extra debug information");
 
-        foreach (var conVar in new[] { _cvTimeout, _cvConnectionTimeout, _cvCacheClients, _cvCacheDuration, _cvDebug })
+        foreach (var conVar in new[] { _cvRedirectTimeout, _cvConnectionTimeout, _cvCacheDuration, _cvDebug })
         {
             if (conVar is not null)
             {
@@ -162,24 +157,24 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
         ApplyOptions();
 
-        if (_cvExtraAddons is not null)
+        if (_cvList is not null)
         {
-            conVars.InstallChangeHook(_cvExtraAddons, OnExtraAddonsChanged);
+            conVars.InstallChangeHook(_cvList, OnListChanged);
         }
 
-        if (_cvClientExtraAddons is not null)
+        if (_cvClientList is not null)
         {
-            conVars.InstallChangeHook(_cvClientExtraAddons, OnClientExtraAddonsChanged);
+            conVars.InstallChangeHook(_cvClientList, OnClientListChanged);
         }
 
-        conVars.CreateServerCommand("ms_add_addon",           OnCommandAddAddon,          "Add a workshop ID to the extra addon list");
-        conVars.CreateServerCommand("ms_remove_addon",        OnCommandRemoveAddon,       "Remove a workshop ID from the extra addon list");
-        conVars.CreateServerCommand("ms_add_client_addon",    OnCommandAddClientAddon,    "Add a workshop ID to the global client-only addon list");
-        conVars.CreateServerCommand("ms_remove_client_addon", OnCommandRemoveClientAddon, "Remove a workshop ID from the global client-only addon list");
-        conVars.CreateServerCommand("ms_download_addon",      OnCommandDownloadAddon,     "Download an addon manually");
-        conVars.CreateServerCommand("ms_reload_map",          OnCommandReloadMap,         "Reload the current map to apply addon changes");
+        conVars.CreateServerCommand("ms_addon_add",           OnCommandAddAddon,          "Add a workshop ID to the server addon list");
+        conVars.CreateServerCommand("ms_addon_remove",        OnCommandRemoveAddon,       "Remove a workshop ID from the server addon list");
+        conVars.CreateServerCommand("ms_addon_client_add",    OnCommandAddClientAddon,    "Add a workshop ID to the download-only addon list for every client");
+        conVars.CreateServerCommand("ms_addon_client_remove", OnCommandRemoveClientAddon, "Remove a workshop ID from the download-only addon list for every client");
+        conVars.CreateServerCommand("ms_addon_download",      OnCommandDownloadAddon,     "Download an addon manually");
+        conVars.CreateServerCommand("ms_addon_reloadmap",     OnCommandReloadMap,         "Reload the current map to apply addon changes");
 
-        // players can re-fetch the addons when they failed to receive them: ms_addon_refresh
+        // players can fetch the addons they do not have mounted: ms_addon_refresh
         _sharedSystem.GetClientManager().InstallCommandCallback("addon_refresh", OnClientCommandRefresh);
 
         var eventManager = _sharedSystem.GetEventManager();
@@ -197,7 +192,7 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
     public void OnServerActivate()
     {
-        if (_cvMountDownload?.GetBool() is not true)
+        if (_cvUpdateOnMapStart?.GetBool() is not true)
         {
             return;
         }
@@ -212,17 +207,17 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
     {
         var conVars = _sharedSystem.GetConVarManager();
 
-        if (_cvExtraAddons is not null)
+        if (_cvList is not null)
         {
-            conVars.RemoveChangeHook(_cvExtraAddons, OnExtraAddonsChanged);
+            conVars.RemoveChangeHook(_cvList, OnListChanged);
         }
 
-        if (_cvClientExtraAddons is not null)
+        if (_cvClientList is not null)
         {
-            conVars.RemoveChangeHook(_cvClientExtraAddons, OnClientExtraAddonsChanged);
+            conVars.RemoveChangeHook(_cvClientList, OnClientListChanged);
         }
 
-        foreach (var conVar in new[] { _cvTimeout, _cvConnectionTimeout, _cvCacheClients, _cvCacheDuration, _cvDebug })
+        foreach (var conVar in new[] { _cvRedirectTimeout, _cvConnectionTimeout, _cvCacheDuration, _cvDebug })
         {
             if (conVar is not null)
             {
@@ -230,12 +225,12 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
             }
         }
 
-        conVars.ReleaseServerCommandCallback("ms_add_addon",           OnCommandAddAddon);
-        conVars.ReleaseServerCommandCallback("ms_remove_addon",        OnCommandRemoveAddon);
-        conVars.ReleaseServerCommandCallback("ms_add_client_addon",    OnCommandAddClientAddon);
-        conVars.ReleaseServerCommandCallback("ms_remove_client_addon", OnCommandRemoveClientAddon);
-        conVars.ReleaseServerCommandCallback("ms_download_addon",      OnCommandDownloadAddon);
-        conVars.ReleaseServerCommandCallback("ms_reload_map",          OnCommandReloadMap);
+        conVars.ReleaseServerCommandCallback("ms_addon_add",           OnCommandAddAddon);
+        conVars.ReleaseServerCommandCallback("ms_addon_remove",        OnCommandRemoveAddon);
+        conVars.ReleaseServerCommandCallback("ms_addon_client_add",    OnCommandAddClientAddon);
+        conVars.ReleaseServerCommandCallback("ms_addon_client_remove", OnCommandRemoveClientAddon);
+        conVars.ReleaseServerCommandCallback("ms_addon_download",      OnCommandDownloadAddon);
+        conVars.ReleaseServerCommandCallback("ms_addon_reloadmap",     OnCommandReloadMap);
 
         _sharedSystem.GetClientManager().RemoveCommandCallback("addon_refresh", OnClientCommandRefresh);
         _sharedSystem.GetAddonManager().RemoveAddonListener(this);
@@ -286,24 +281,48 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
     public void ReloadMap()
         => _sharedSystem.GetAddonManager().ReloadMap();
 
-    public IReadOnlyList<ulong> GetClientAddons(SteamID steamId = default)
+    public IReadOnlyList<ulong> GetClientAddons()
+        => _globalClientAddons.ToArray();
+
+    public IReadOnlyList<ulong> GetClientAddons(SteamID steamId)
     {
-        if (steamId == default)
-        {
-            return _globalClientAddons.ToArray();
-        }
+        ArgumentOutOfRangeException.ThrowIfZero(steamId.AsPrimitive(), nameof(steamId));
 
         return _clientAddons.TryGetValue(steamId, out var list) ? list.ToArray() : [];
     }
 
-    public bool AddClientAddon(ulong addon, SteamID steamId = default, bool refresh = false)
+    public bool AddClientAddon(ulong addon, bool refresh = false)
     {
+        if (addon == 0 || _globalClientAddons.Contains(addon))
+        {
+            return false;
+        }
+
+        _globalClientAddons.Add(addon);
+        SyncConVar(_cvClientList, _globalClientAddons);
+
+        if (refresh)
+        {
+            // sends only what the clients do not have mounted yet
+            RefreshClients(default, false);
+        }
+
+        return true;
+    }
+
+    public bool AddClientAddon(ulong addon, SteamID steamId, bool refresh = false)
+    {
+        ArgumentOutOfRangeException.ThrowIfZero(steamId.AsPrimitive(), nameof(steamId));
+
         if (addon == 0)
         {
             return false;
         }
 
-        var list = GetClientAddonList(steamId);
+        if (!_clientAddons.TryGetValue(steamId, out var list))
+        {
+            _clientAddons[steamId] = list = [];
+        }
 
         if (list.Contains(addon))
         {
@@ -312,43 +331,54 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
         list.Add(addon);
 
-        if (steamId == default)
-        {
-            SyncConVar(_cvClientExtraAddons, _globalClientAddons);
-        }
-
         if (refresh)
         {
-            // like MAM, only sends what the clients do not have yet
             RefreshClients(steamId, false);
         }
 
         return true;
     }
 
-    public bool RemoveClientAddon(ulong addon, SteamID steamId = default)
+    public bool RemoveClientAddon(ulong addon)
     {
-        var removed = GetClientAddonList(steamId).Remove(addon);
-
-        if (removed && steamId == default)
+        if (!_globalClientAddons.Remove(addon))
         {
-            SyncConVar(_cvClientExtraAddons, _globalClientAddons);
+            return false;
         }
 
-        return removed;
+        SyncConVar(_cvClientList, _globalClientAddons);
+
+        return true;
     }
 
-    public void ClearClientAddons(SteamID steamId = default)
+    public bool RemoveClientAddon(ulong addon, SteamID steamId)
     {
-        if (steamId != default)
-        {
-            _clientAddons.Remove(steamId);
+        ArgumentOutOfRangeException.ThrowIfZero(steamId.AsPrimitive(), nameof(steamId));
 
-            return;
+        if (!_clientAddons.TryGetValue(steamId, out var list) || !list.Remove(addon))
+        {
+            return false;
         }
 
+        if (list.Count == 0)
+        {
+            _clientAddons.Remove(steamId);
+        }
+
+        return true;
+    }
+
+    public void ClearClientAddons()
+    {
         _globalClientAddons.Clear();
-        SyncConVar(_cvClientExtraAddons, _globalClientAddons);
+        SyncConVar(_cvClientList, _globalClientAddons);
+    }
+
+    public void ClearClientAddons(SteamID steamId)
+    {
+        ArgumentOutOfRangeException.ThrowIfZero(steamId.AsPrimitive(), nameof(steamId));
+
+        _clientAddons.Remove(steamId);
     }
 
     public bool RefreshClient(SteamID steamId)
@@ -356,6 +386,11 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
     public bool DownloadAddon(ulong addon, bool reloadMap = false, bool force = true)
     {
+        if (addon == 0)
+        {
+            return false;
+        }
+
         var steam = _sharedSystem.GetModSharp().GetSteamGameServer();
 
         if (!steam.IsAvailable())
@@ -374,6 +409,13 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
         // the core also reloads the map once its downloads finish
         if (!_sharedSystem.GetAddonManager().UpdateAddon(addon, reloadMap))
         {
+            if (!steam.BLoggedOn())
+            {
+                _logger.LogInformation("Download for addon {Addon} starts once logged on to Steam", addon);
+
+                return true;
+            }
+
             _logger.LogWarning("Failed to start download for addon {Addon}", addon);
 
             return false;
@@ -383,6 +425,9 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
         return true;
     }
+
+    public void MarkAddonUpdated(ulong addon)
+        => _sharedSystem.GetAddonManager().MarkAddonUpdated(addon);
 
     public bool HasUGCConnection()
     {
@@ -395,11 +440,11 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
 #region Listeners
 
-    public void OnClientQueryAddons(SteamID steamId, List<ulong> addons)
+    public void OnClientQueryAddons(IGameClient client, List<ulong> addons)
     {
         addons.AddRange(_globalClientAddons);
 
-        if (_clientAddons.TryGetValue(steamId, out var list))
+        if (_clientAddons.TryGetValue(client.SteamId, out var list))
         {
             addons.AddRange(list.Where(x => !addons.Contains(x)));
         }
@@ -408,7 +453,7 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
     public bool HookFireEvent(IGameEvent @event, ref bool serverOnly)
     {
         // clients reconnecting for addons would spam "loop shutdown" in chat
-        if (_cvBlockDisconnectMessages?.GetBool() is true
+        if (_cvHideReconnectMessages?.GetBool() is true
             && @event.GetName() == "player_disconnect"
             && @event.GetInt("reason") == (int) NetworkDisconnectionReason.LoopShutdown)
         {
@@ -492,7 +537,7 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
 #endregion
 
-    private void OnExtraAddonsChanged(IConVar conVar)
+    private void OnListChanged(IConVar conVar)
     {
         if (_syncingConVar)
         {
@@ -504,7 +549,7 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
         ApplyAddons(false, false);
     }
 
-    private void OnClientExtraAddonsChanged(IConVar conVar)
+    private void OnClientListChanged(IConVar conVar)
     {
         if (_syncingConVar)
         {
@@ -521,7 +566,7 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
         if (syncConVar)
         {
-            SyncConVar(_cvExtraAddons, _addons);
+            SyncConVar(_cvList, _addons);
         }
 
         _logger.LogInformation("Server addons: [{Addons}]", string.Join(", ", _addons));
@@ -576,32 +621,18 @@ public sealed class AddonManager : IModSharpModule, IAddonManager, IAddonListene
 
     private void ApplyOptions()
     {
-        var cacheDuration = _cvCacheClients?.GetBool() is true ? _cvCacheDuration?.GetFloat() ?? 0 : -1;
-
         _sharedSystem.GetAddonManager()
-                     .SetOptions(new AddonOptions(_cvTimeout?.GetFloat() ?? 10,
-                                                  _cvConnectionTimeout?.GetFloat() ?? 30,
-                                                  cacheDuration,
-                                                  _cvDebug?.GetBool() ?? false));
+                     .SetOptions(new AddonOptions
+                     {
+                         ClientTimeout     = _cvRedirectTimeout?.GetFloat() ?? 10,
+                         ConnectionTimeout = _cvConnectionTimeout?.GetFloat() ?? 30,
+                         CacheDuration     = _cvCacheDuration?.GetFloat() ?? -1,
+                         Debug             = _cvDebug?.GetBool() ?? false,
+                     });
     }
 
     private IEnumerable<ulong> ReadConfig(string key)
         => _configuration.GetSection(key).Get<ulong[]>()?.Where(x => x > 0).Distinct() ?? [];
-
-    private List<ulong> GetClientAddonList(SteamID steamId)
-    {
-        if (steamId == default)
-        {
-            return _globalClientAddons;
-        }
-
-        if (!_clientAddons.TryGetValue(steamId, out var list))
-        {
-            _clientAddons[steamId] = list = [];
-        }
-
-        return list;
-    }
 
     private ulong? ParseAddonArg(StringCommand command)
     {

@@ -23,6 +23,7 @@
 
 #include "hook/network.h"
 #include "logging.h"
+#include "manager/AddonManager.h"
 #include "netmessage.h"
 #include "sdkproxy.h"
 
@@ -39,9 +40,6 @@
 #include "cstrike/type/CRecipientFilter.h"
 #include "cstrike/type/CTrace.h"
 #include "cstrike/type/ResourceSystem.h"
-
-#include "manager/AddonManager.h"
-
 
 namespace google::protobuf
 {
@@ -332,6 +330,11 @@ static bool AddonUpdateAddon(uint64_t fileId, bool reloadMap)
     return g_AddonManager.UpdateAddon(fileId, reloadMap);
 }
 
+static void AddonMarkAddonUpdated(uint64_t fileId)
+{
+    g_AddonManager.MarkAddonUpdated(fileId);
+}
+
 static void AddonReloadMap()
 {
     g_AddonManager.ReloadMap();
@@ -410,6 +413,7 @@ void Init()
     bridge::CreateNative("Game.AddonResetClientCache", reinterpret_cast<void*>(AddonResetClientCache));
     bridge::CreateNative("Game.AddonRefreshClient", reinterpret_cast<void*>(AddonRefreshClient));
     bridge::CreateNative("Game.AddonUpdateAddon", reinterpret_cast<void*>(AddonUpdateAddon));
+    bridge::CreateNative("Game.AddonMarkAddonUpdated", reinterpret_cast<void*>(AddonMarkAddonUpdated));
     bridge::CreateNative("Game.AddonReloadMap", reinterpret_cast<void*>(AddonReloadMap));
     bridge::CreateNative("Game.AddonSetOptions", reinterpret_cast<void*>(AddonSetOptions));
     bridge::CreateNative("Game.AddonSetClientQueryEnabled", reinterpret_cast<void*>(AddonSetClientQueryEnabled));

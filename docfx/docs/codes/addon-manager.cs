@@ -24,6 +24,22 @@ public sealed class AddonManagerExample : IModSharpModule
         => true;
 
     public void OnAllModulesLoaded()
+        => AddAddons();
+
+    // the module keeps per-client addons in memory, add them again after it is reloaded
+    public void OnLibraryConnected(string name)
+    {
+        if (name == "AddonManager")
+        {
+            AddAddons();
+        }
+    }
+
+    public void Shutdown()
+    {
+    }
+
+    private void AddAddons()
     {
         _addonManager = _sharedSystem.GetSharpModuleManager()
                                      .GetOptionalSharpModuleInterface<IAddonManager>(IAddonManager.Identity);
@@ -38,10 +54,6 @@ public sealed class AddonManagerExample : IModSharpModule
 
         // deliver an extra addon to one client only, refresh sends it right away if the client is in game.
         addons.AddClientAddon(123123123789, new SteamID(76561198000000000UL), refresh: true);
-    }
-
-    public void Shutdown()
-    {
     }
 
     public string DisplayName   => "Addon Manager Example";

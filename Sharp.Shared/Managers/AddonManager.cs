@@ -26,7 +26,8 @@ namespace Sharp.Shared.Managers;
 
 /// <summary>
 ///     Low-level workshop addon delivery, the <c>Sharp.Modules.AddonManager</c> module is built on it. <br />
-///     Use the module unless you are writing your own addon manager. <br />
+///     Use the module for server addons and per-SteamID client addons, install an <see cref="IAddonListener" /> here
+///     to deliver by properties of the connecting client (e.g. <see cref="Objects.IGameClient.PerfectWorld" />), alongside the module. <br />
 ///     Active on a map whenever it has any addon or an <see cref="IAddonListener" /> is installed.
 /// </summary>
 public interface IAddonManager
@@ -39,21 +40,29 @@ public interface IAddonManager
     /// <summary>
     ///     Replace the server addons. Takes effect on the next map change, changing the map is up to the caller.
     /// </summary>
-    /// <returns>always true (kept for compatibility)</returns>
-    bool SetAddons(IReadOnlyList<ulong> addons);
+    void SetAddons(IReadOnlyList<ulong> addons);
 
     /// <summary>
-    ///     Forget which addons a client already downloaded, <c>default</c> resets every client
+    ///     Forget which addons every client already downloaded. <br />
+    ///     A connected client verifies the addons it has mounted again only when it reconnects, not on a map change. <br />
+    ///     An addon it is downloading is redirected once more when it reconnects.
     /// </summary>
-    void ResetClientCache(SteamID steamId = default);
+    void ResetClientCache();
 
     /// <summary>
-    ///     Resend the addons to an in-game client, the client will reconnect. <br />
-    ///     <paramref name="resetCache" /> resends every addon (e.g. it failed to receive them),
-    ///     otherwise only the addons it does not have yet (e.g. just added by an <see cref="IAddonListener" />). <br />
+    ///     <see cref="ResetClientCache()" /> for one client
+    /// </summary>
+    /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="steamId" /> is 0 (e.g. a bot)</exception>
+    void ResetClientCache(SteamID steamId);
+
+    /// <summary>
+    ///     Send an in-game client the first of its addons it does not have mounted (e.g. just added by an <see cref="IAddonListener" />),
+    ///     the client will reconnect to download it. <br />
+    ///     <paramref name="resetCache" /> also forgets which addons it downloaded (except the current workshop map), so the ones it has mounted
+    ///     are verified again on its next reconnect. They are not sent right away, a mounted addon can not be updated on Windows. <br />
     ///     Can not force Steam to verify broken local files.
     /// </summary>
-    /// <returns>false when the client is not in game, still downloading, or there is nothing to send</returns>
+    /// <returns>false when the client is not in game, still downloading, or has every addon mounted (<paramref name="resetCache" /> still applies in the last case)</returns>
     bool RefreshClient(SteamID steamId, bool resetCache = true);
 
     /// <summary>
@@ -64,6 +73,17 @@ public interface IAddonManager
     /// <param name="addon">Workshop ID</param>
     /// <param name="reloadMap">Reload the map once every download that asked for it finished, skipped when all of them failed</param>
     bool UpdateAddon(ulong addon, bool reloadMap = false);
+
+    /// <summary>
+    ///     Mark an addon as updated: connected clients unmount it and download it again on the next map change,
+    ///     nobody reconnects right away. A client downloading it is redirected once more when it reconnects.
+    ///     New connections verify it as usual.
+    ///     A client that has the marked workshop map mounted downloads it again without unmounting it when the next map is that map,
+    ///     the same as Valve's own map change (the update can fail on Windows).
+    ///     When every addon of a Valve map without an addon of its own is marked, none is unmounted and they are verified on the next reconnect. <br />
+    ///     Never called by ModSharp (<see cref="UpdateAddon" /> included), call it yourself after updating the addon.
+    /// </summary>
+    void MarkAddonUpdated(ulong addon);
 
     /// <summary>
     ///     Reload the current map. A workshop map uses <c>ds_workshop_changelevel</c> when the server already has it

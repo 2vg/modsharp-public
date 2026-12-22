@@ -18,7 +18,7 @@
  */
 
 using System.Collections.Generic;
-using Sharp.Shared.Units;
+using Sharp.Shared.Objects;
 
 namespace Sharp.Shared.Listeners;
 
@@ -37,11 +37,18 @@ public interface IAddonListener
     int ListenerPriority { get; }
 
     /// <summary>
-    ///     Called on every connection attempt to collect extra addons for this client (on top of the server addons). <br />
-    ///     Clients reconnect once per addon, so return the same result for the same client while it is downloading. <br />
-    ///     Runs while the server answers the connection (before ClientConnect), keep it fast and synchronous.
+    ///     Collect extra addons for this client (on top of the server addons). <br />
+    ///     Called when the server answers a connection, on the new map's CheckConnect after an in-place map change,
+    ///     and on <see cref="Managers.IAddonManager.RefreshClient" />. <br />
+    ///     The first two run before the <c>ClientConnect</c> hook and <see cref="IClientListener.OnClientConnected" />,
+    ///     so per-player state a module creates there does not exist yet (on an in-place map change the module already received
+    ///     <see cref="IClientListener.OnClientDisconnected" /> for this client).
+    ///     Engine fields of <paramref name="client" /> such as <see cref="IGameClient.SteamId" /> and
+    ///     <see cref="IGameClient.PerfectWorld" /> are readable. <br />
+    ///     A client connects several times while it downloads, return the same result for the same client on the same map. <br />
+    ///     Keep it fast and synchronous.
     /// </summary>
-    void OnClientQueryAddons(SteamID steamId, List<ulong> addons)
+    void OnClientQueryAddons(IGameClient client, List<ulong> addons)
     {
     }
 }

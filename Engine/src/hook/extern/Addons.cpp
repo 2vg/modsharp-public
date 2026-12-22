@@ -28,13 +28,12 @@
  *   Copyright (C) 2024-2025 xen
  */
 
-
 #include "address.h"
 #include "bridge/forwards/forward.h"
 #include "global.h"
-#include "manager/AddonManager.h"
 #include "hook/installer.h"
 #include "logging.h"
+#include "manager/AddonManager.h"
 #include "manager/HookManager.h"
 #include "module.h"
 #include "sdkproxy.h"
@@ -56,7 +55,6 @@
 #include "cstrike/type/CUtlString.h"
 
 #include <proto/networkbasetypes.pb.h>
-#include <steamworks/isteamugc.h>
 
 #include <safetyhook.hpp>
 
@@ -71,7 +69,7 @@ constexpr int    MAX_CLIENT_ADDONS = 64;
 constexpr size_t ADDON_PATH_LENGTH = 260;
 
 // tuned through IAddonManager.SetOptions
-static double s_flClientTimeout     = 10;  // seconds allowed between reconnects for the next addon
+static double s_flClientTimeout     = 10;  // seconds from a redirect until the client reconnects with the addon, <= 0 unlimited
 static double s_flConnectionTimeout = 0;   // seconds allowed to accept the first addon, 0 disables
 static double s_flCacheDuration     = 600; // keep downloaded addons per client, 0 forever, < 0 disabled
 static bool   s_bDebug              = false;
@@ -80,10 +78,20 @@ struct AddonsClientInfo_t
 {
     double                   lastActiveTime {};
     double                   connectionStartTime {};
+    double                   redirectTime {};
     bool                     connecting {};
-    std::vector<std::string> addons; // per-client addons from IAddonListener, refreshed on every ReplyConnection
+    bool                     newConnection {};
+    bool                     locked {};
+    bool                     lockedKick {};
+    bool                     inPlaceChanged {};
+    std::vector<std::string> addons; // per-client addons from IAddonListener, as of the last query
     std::vector<std::string> downloadedAddons;
+    std::vector<std::string> lockedAddons; // S2C_CONNECTION of the current connection, empty sends the engine's own
+    std::vector<std::string> mounted;      // mounted on the client, not on the server
+    std::vector<std::string> reverify;     // marked updated, dropped from the next in-place map change to be downloaded again
+    std::vector<std::string> unverified;   // cleared from the history while connected, verified again on the next reconnect
     std::string              currentPendingAddon;
+    std::string              allowedAddon;
 };
 
 struct AddonsDownload_t
@@ -91,16 +99,18 @@ struct AddonsDownload_t
     uint64_t fileId;
     bool     reloadMap; // reload once every reloadMap download finishes
     bool     remount;   // was mounted before an update, mount it again once done
+    bool     autoMount; // queued by MountAddon, its reload counts only while it is still a server addon
 };
 
 static std::unordered_map<SteamId_t, AddonsClientInfo_t> s_ClientInfos;
-static std::vector<std::string>                              s_MountedAddons;
+static std::vector<std::string>                          s_MountedAddons;
 static std::deque<AddonsDownload_t>                      s_DownloadQueue;
 static std::vector<AddonsDownload_t>                     s_PreLoginDownloads; // failed to start before the Steam logon
-static std::vector<SteamId_t>                                s_TimedOutClients;
-static std::string                                           s_CurrentWorkshopMap;
-static std::string                                           s_ScriptWorkshopMap; // s_CurrentWorkshopMap of the loaded level, committed on ServerInit
-static bool                                                 s_bReloadBatchSucceeded = false;
+static std::vector<SteamId_t>                            s_TimedOutClients;
+static std::string                                       s_CurrentWorkshopMap;
+static std::string                                       s_ScriptWorkshopMap; // s_CurrentWorkshopMap of the loaded level, committed on ServerInit
+static bool                                              s_bReloadBatchSucceeded = false;
+static bool                                              s_bRefreshSending       = false;
 
 static bool HasUGC()
 {
@@ -140,15 +150,57 @@ static std::vector<std::string> GetClientAddons(SteamId_t steamId)
     return result;
 }
 
-static std::vector<std::string> GetRemainingAddons(SteamId_t steamId)
+static bool Contains(const std::vector<std::string>& list, const std::string& addon)
 {
-    auto        all  = GetClientAddons(steamId);
-    const auto& info = s_ClientInfos[steamId];
+    return std::ranges::find(list, addon) != list.end();
+}
 
-    std::erase_if(all, [&](const std::string& addon) {
-        return std::ranges::find(info.downloadedAddons, addon) != info.downloadedAddons.end();
-    });
-    return all;
+static void AppendUnique(std::vector<std::string>& list, const std::string& addon)
+{
+    if (!Contains(list, addon))
+        list.push_back(addon);
+}
+
+static std::vector<std::string> SplitAddons(const char* pszAddons)
+{
+    auto result = StringSplit(pszAddons, ",");
+    std::erase_if(result, [](const std::string& addon) { return addon.empty(); });
+    return result;
+}
+
+// a name (official community map) carries no id, the client mounts it by name without downloading
+static bool IsDownloaded(const AddonsClientInfo_t& info, const std::string& addon)
+{
+    return !StrIsNumber(addon) || Contains(info.downloadedAddons, addon);
+}
+
+// never a mounted addon: the client keeps its mounts while it downloads, and Windows locks a mounted vpk against the update
+static std::string GetRedirectTarget(SteamId_t steamId, const AddonsClientInfo_t& info)
+{
+    for (const auto& addon : GetClientAddons(steamId))
+    {
+        if (StrIsNumber(addon) && !Contains(info.mounted, addon))
+            return addon;
+    }
+    return {};
+}
+
+static void SetPendingAddon(AddonsClientInfo_t& info, const std::string& addon)
+{
+    info.currentPendingAddon = addon;
+    info.redirectTime        = Plat_FloatTime();
+    std::erase(info.reverify, addon);
+    std::erase(info.unverified, addon);
+}
+
+static void LockConnection(AddonsClientInfo_t& info, std::vector<std::string> addons, bool kick)
+{
+    info.locked       = true;
+    info.lockedKick   = kick;
+    info.lockedAddons = std::move(addons);
+    info.reverify.clear();
+    info.unverified.clear();
+    info.inPlaceChanged = false;
 }
 
 static CServerSideClient* GetClientByNetChannel(const INetChannel* pNetChan)
@@ -189,7 +241,7 @@ static bool IsDownloading(uint64_t fileId)
 }
 
 // DownloadItem fails until the server logs on to Steam, retried in AddonsOnSteamServersConnected
-static void DeferDownload(uint64_t fileId, bool reloadMap)
+static void DeferDownload(uint64_t fileId, bool reloadMap, bool autoMount)
 {
     // logged on already, the id is invalid and a retry would not help
     if (g_pSteamApiProxy->BLoggedOn())
@@ -197,29 +249,35 @@ static void DeferDownload(uint64_t fileId, bool reloadMap)
 
     if (const auto it = std::ranges::find_if(s_PreLoginDownloads, [&](const auto& e) { return e.fileId == fileId; });
         it != s_PreLoginDownloads.end())
+    {
         it->reloadMap |= reloadMap;
+        if (reloadMap && !autoMount)
+            it->autoMount = false;
+    }
     else
-        s_PreLoginDownloads.push_back({fileId, reloadMap, false});
+        s_PreLoginDownloads.push_back({fileId, reloadMap, false, autoMount});
 }
 
-static bool DownloadAddon(uint64_t fileId, bool reloadMap, bool remount)
+static bool DownloadAddon(uint64_t fileId, bool reloadMap, bool remount, bool autoMount = false)
 {
     if (const auto it = std::ranges::find_if(s_DownloadQueue, [&](const auto& e) { return e.fileId == fileId; });
         it != s_DownloadQueue.end())
     {
         it->reloadMap |= reloadMap;
         it->remount |= remount;
+        if (reloadMap && !autoMount)
+            it->autoMount = false;
         return true;
     }
 
     if (!g_pSteamApiProxy->DownloadItem(fileId, false))
     {
         LogInfo("[Addons] Failed to start download for %llu", fileId);
-        DeferDownload(fileId, reloadMap);
+        DeferDownload(fileId, reloadMap, autoMount);
         return false;
     }
 
-    s_DownloadQueue.push_back({fileId, reloadMap, remount});
+    s_DownloadQueue.push_back({fileId, reloadMap, remount, autoMount});
     LogInfo("[Addons] Download started for %llu", fileId);
     return true;
 }
@@ -252,17 +310,16 @@ static bool MountAddon(const char* pszAddon)
         return true;
 
     const auto fileId = strtoull(pszAddon, nullptr, 10);
-    const auto state  = g_pSteamApiProxy->GetItemState(fileId);
 
-    if (state & k_EItemStateLegacyItem)
+    if (g_pSteamApiProxy->IsLegacyItem(fileId))
     {
         LogInfo("[Addons] %s is a legacy item (Source 1), skipping", pszAddon);
         return false;
     }
-    if (!(state & k_EItemStateInstalled))
+    if (!g_pSteamApiProxy->IsItemInstalled(fileId))
     {
         LogInfo("[Addons] %s is not installed, queuing a download", pszAddon);
-        DownloadAddon(fileId, true, false);
+        DownloadAddon(fileId, true, false, true);
         return false;
     }
 
@@ -351,6 +408,11 @@ static void RefreshAddons(bool reloadMap)
         g_AddonManager.ReloadMap();
 }
 
+static bool IsServerAddon(uint64_t fileId)
+{
+    return std::ranges::find(g_AddonManager.GetAddons(), fileId) != g_AddonManager.GetAddons().end();
+}
+
 static void RemountAddon(uint64_t fileId)
 {
     if (std::ranges::find(g_AddonManager.GetActiveAddons(), fileId) != g_AddonManager.GetActiveAddons().end())
@@ -365,7 +427,7 @@ static void FinishReloadBatch()
 
     if (!std::exchange(s_bReloadBatchSucceeded, false))
     {
-        LogInfo("[Addons] All downloads failed, skipping map reload");
+        LogInfo("[Addons] No download needs a map reload, skipping it");
         return;
     }
 
@@ -373,21 +435,40 @@ static void FinishReloadBatch()
     g_AddonManager.ReloadMap();
 }
 
-void AddonsOnDownloadItemResult(uint64_t fileId, int eResult)
+void AddonsOnDownloadItemResult(uint64_t fileId, bool success, int eResult)
 {
-    std::erase_if(s_PreLoginDownloads, [&](const auto& e) { return e.fileId == fileId; });
+    bool deferredReload    = false;
+    bool deferredAutoMount = false;
+    if (const auto deferred = std::ranges::find_if(s_PreLoginDownloads, [&](const auto& e) { return e.fileId == fileId; });
+        deferred != s_PreLoginDownloads.end())
+    {
+        deferredReload    = deferred->reloadMap;
+        deferredAutoMount = deferred->autoMount;
+        s_PreLoginDownloads.erase(deferred);
+    }
 
     const auto it = std::ranges::find_if(s_DownloadQueue, [&](const auto& e) { return e.fileId == fileId; });
     if (it == s_DownloadQueue.end())
-        return; // not our download
+    {
+        // erased from the deferred list above, nothing else settles its reload batch
+        if (deferredReload)
+        {
+            if (success && (!deferredAutoMount || IsServerAddon(fileId)))
+                s_bReloadBatchSucceeded = true;
+            FinishReloadBatch();
+        }
+        return;
+    }
 
     const auto entry = *it;
     s_DownloadQueue.erase(it);
 
-    if (eResult == k_EResultOK)
+    if (success)
     {
         LogInfo("[Addons] Addon %llu downloaded", fileId);
-        if (entry.reloadMap)
+        if (entry.reloadMap && entry.autoMount && !IsServerAddon(fileId))
+            LogInfo("[Addons] Addon %llu is no longer a server addon, not reloading for it", fileId);
+        else if (entry.reloadMap)
             s_bReloadBatchSucceeded = true;
     }
     else
@@ -405,7 +486,6 @@ bool AddonsUpdateAddon(uint64_t fileId, bool reloadMap)
     if (!HasUGC() || fileId == 0)
         return false;
 
-    // already queued (e.g. by MountAddon), only merge the reload request
     if (IsDownloading(fileId))
         return DownloadAddon(fileId, reloadMap, false);
 
@@ -450,7 +530,7 @@ void AddonsOnSteamApiActivated()
         it               = s_DownloadQueue.erase(it);
         if (entry.remount)
             RemountAddon(entry.fileId);
-        DeferDownload(entry.fileId, entry.reloadMap);
+        DeferDownload(entry.fileId, entry.reloadMap, entry.autoMount);
         reloadDropped |= entry.reloadMap;
     }
 
@@ -475,7 +555,10 @@ void AddonsOnSteamServersConnected()
     bool reloadRequested = false;
     for (const auto& e : std::exchange(s_PreLoginDownloads, {}))
     {
-        AddonsUpdateAddon(e.fileId, e.reloadMap);
+        if (e.autoMount)
+            DownloadAddon(e.fileId, e.reloadMap, false, true);
+        else
+            AddonsUpdateAddon(e.fileId, e.reloadMap);
         reloadRequested |= e.reloadMap;
     }
 
@@ -484,12 +567,55 @@ void AddonsOnSteamServersConnected()
         FinishReloadBatch();
 }
 
+static void ResetClientCache(AddonsClientInfo_t& info)
+{
+    for (const auto& addon : info.downloadedAddons)
+        AppendUnique(info.unverified, addon);
+
+    // the pending addon stays, it is what stops RefreshClient from sending a second CHANGELEVEL to a client
+    // still downloading, which the client rejects and drops back to the main menu
+    if (!info.currentPendingAddon.empty())
+        AppendUnique(info.unverified, info.currentPendingAddon);
+
+    info.downloadedAddons.clear();
+}
+
 void AddonsResetClientCache(SteamId_t steamId)
 {
     if (steamId == 0)
-        s_ClientInfos.clear();
-    else
-        s_ClientInfos.erase(steamId);
+    {
+        for (auto& [id, info] : s_ClientInfos)
+            ResetClientCache(info);
+    }
+    else if (const auto it = s_ClientInfos.find(steamId); it != s_ClientInfos.end())
+    {
+        ResetClientCache(it->second);
+    }
+}
+
+void AddonsMarkAddonUpdated(uint64_t fileId)
+{
+    const auto addon = std::to_string(fileId);
+
+    // not limited to the server's client list, clients are off it while a map change loads
+    for (auto& [steamId, info] : s_ClientInfos)
+    {
+        std::erase(info.downloadedAddons, addon);
+
+        if (Contains(info.mounted, addon) || info.currentPendingAddon == addon)
+            AppendUnique(info.reverify, addon);
+    }
+}
+
+void AddonsOnClientConnected(SteamId_t steamId)
+{
+    if (const auto it = s_ClientInfos.find(steamId); it != s_ClientInfos.end())
+        it->second.newConnection = true;
+}
+
+void AddonsSetRefreshSending(bool sending)
+{
+    s_bRefreshSending = sending;
 }
 
 void AddonsCancelRefresh(SteamId_t steamId)
@@ -498,11 +624,11 @@ void AddonsCancelRefresh(SteamId_t steamId)
         it->second.currentPendingAddon.clear();
 }
 
-static void QueryClientAddons(SteamId_t steamId, AddonsClientInfo_t& info)
+static void QueryClientAddons(CServerSideClient* pClient, AddonsClientInfo_t& info)
 {
     uint64_t        buffer[MAX_CLIENT_ADDONS];
     NativeFixedSpan span(buffer, 0, MAX_CLIENT_ADDONS);
-    forwards::OnClientQueryAddons->Invoke(steamId, &span);
+    forwards::OnClientQueryAddons->Invoke(pClient, &span);
 
     info.addons.clear();
     for (int i = 0; i < std::min(span.m_nCount, MAX_CLIENT_ADDONS); i++)
@@ -512,15 +638,22 @@ static void QueryClientAddons(SteamId_t steamId, AddonsClientInfo_t& info)
     }
 }
 
-std::string AddonsPrepareRefresh(SteamId_t steamId, bool resetCache)
+std::string AddonsPrepareRefresh(CServerSideClient* pClient, bool resetCache)
 {
-    auto& info = s_ClientInfos[steamId];
+    const auto steamId = pClient->GetSteamId();
+    auto&      info    = s_ClientInfos[steamId];
 
     if (!info.currentPendingAddon.empty())
         return {};
 
     if (resetCache)
     {
+        for (const auto& addon : info.downloadedAddons)
+        {
+            if (addon != s_CurrentWorkshopMap)
+                AppendUnique(info.unverified, addon);
+        }
+
         info.downloadedAddons.clear();
 
         // the client is in game, so it already has the map
@@ -529,18 +662,17 @@ std::string AddonsPrepareRefresh(SteamId_t steamId, bool resetCache)
     }
 
     // pick up addons the listeners added since the client connected
-    QueryClientAddons(steamId, info);
+    QueryClientAddons(pClient, info);
 
-    const auto remaining = GetRemainingAddons(steamId);
-    return remaining.empty() ? std::string() : remaining[0];
+    return GetRedirectTarget(steamId, info);
 }
 
 void AddonsOnHostStateRequestPre(CHostStateRequest* pRequest)
 {
     s_CurrentWorkshopMap.clear();
 
-    // without a cache clients go through the download flow again on the next map,
-    // the history is kept while they stay on this one so a refresh only sends the new addons
+    // without a cache a reconnect after the map change goes through the download flow again,
+    // an in-place change records again what stays mounted
     if (s_flCacheDuration < 0)
     {
         for (auto& [steamId, info] : s_ClientInfos)
@@ -584,28 +716,91 @@ void AddonsOnSignonStateNetMessagePre(INetChannel* pNetChannel, CNetMessagePB<CN
 
     if (pData->signon_state() == SIGNONSTATE_CHANGELEVEL)
     {
-        // HACK Valve 24/7/27: sending 2+ ids on a native changelevel stalls the client
-        if (const auto addonsStr = pData->addons(); addonsStr.find(',') != std::string::npos)
+        if (s_bRefreshSending)
         {
-            if (auto vecAddons = StringSplit(addonsStr.c_str(), ","); !vecAddons.empty())
+            if (!pData->addons().empty())
+                SetPendingAddon(info, pData->addons());
+            return;
+        }
+
+        // an engine map change: still on the old level, and the module already saw OnClientDisconnected
+        // (engine 20261217: Inactivate disconnects the client at 0x1800ba8de before sending this), so the
+        // listeners are not asked here but on the new level's CheckConnect
+        const auto all = GetClientAddons(steamId);
+        if (all.empty())
+        {
+            info.mounted.clear();
+            info.inPlaceChanged = true;
+            return;
+        }
+
+        std::vector<std::string> keep;
+        std::string              prefix;
+
+        if (!StrIsNumber(all[0]))
+        {
+            keep.push_back(all[0]);
+            for (size_t i = 1; i < all.size(); i++)
             {
-                pData->set_addons(vecAddons[0]);
-                info.currentPendingAddon = vecAddons[0];
+                if (StrIsNumber(all[i]) && Contains(info.mounted, all[i]) && !Contains(info.reverify, all[i]))
+                    keep.push_back(all[i]);
             }
         }
-        else if (!pData->addons().empty())
+        else
         {
-            info.currentPendingAddon = pData->addons();
+            // HACK Valve 24/7/27: sending 2+ ids on a native changelevel stalls the client
+            std::string target;
+            if (const auto it = std::ranges::find_if(all, [&](const auto& addon) { return !Contains(info.mounted, addon); });
+                it != all.end())
+                target = *it;
+            else if (all[0] == s_CurrentWorkshopMap && Contains(info.reverify, all[0]))
+                target = all[0];
+
+            if (!target.empty())
+            {
+                pData->set_addons(target);
+                SetPendingAddon(info, target);
+                return;
+            }
+
+            for (const auto& addon : all)
+            {
+                if (!Contains(info.reverify, addon))
+                    keep.push_back(addon);
+            }
+            if (keep.empty())
+                keep = all;
+
+            // the client reads no id from a leading comma and changes level in place, keeping its connection
+            prefix = ",";
         }
+
+        for (const auto& addon : all)
+        {
+            if (Contains(info.reverify, addon) && !Contains(keep, addon))
+                std::erase(info.downloadedAddons, addon);
+        }
+
+        // skipping these keeps a deliberate clear (MarkAddonUpdated, ResetClientCache, refresh) for the next reconnect
+        // the allowed addon waits for the new level's CheckConnect, a client still downloading it drops back to the main menu
+        for (const auto& addon : keep)
+        {
+            if (StrIsNumber(addon) && addon != info.allowedAddon && !Contains(info.reverify, addon) && !Contains(info.unverified, addon))
+                AppendUnique(info.downloadedAddons, addon);
+        }
+
+        pData->set_addons(prefix + StringJoin(keep, ","));
+        info.mounted        = std::move(keep);
+        info.inPlaceChanged = true;
         return;
     }
 
-    const auto remaining = GetRemainingAddons(steamId);
-    if (remaining.empty())
+    const auto target = GetRedirectTarget(steamId, info);
+    if (target.empty())
         return;
 
-    info.currentPendingAddon = remaining[0];
-    pData->set_addons(remaining[0]);
+    SetPendingAddon(info, target);
+    pData->set_addons(target);
     pData->set_signon_state(SIGNONSTATE_CHANGELEVEL);
 }
 
@@ -620,7 +815,34 @@ BeginStaticHookScope(ReplyConnection)
         if (steamId == 0)
             return ReplyConnection(pServer, pClient);
 
-        auto&      info = s_ClientInfos[steamId];
+        auto& info = s_ClientInfos[steamId];
+
+        const auto reply = [&](const std::vector<std::string>& addons) {
+            if (addons.empty())
+                return ReplyConnection(pServer, pClient);
+
+            const std::string originalAddons = pServer->GetAddonName() ? pServer->GetAddonName() : "";
+
+            pServer->SetAddonName(StringJoin(addons, ",").c_str());
+            ReplyConnection(pServer, pClient);
+            pServer->SetAddonName(originalAddons.c_str());
+        };
+
+        // engine 20261217 also replies to a resent C2S_CONNECT (0x1800a2e13) and every tick before the first packet
+        // (0x18009bc94), neither goes through Connected; the answer must not flip within one connection
+        if (!info.newConnection && info.locked)
+        {
+            if (info.lockedKick)
+            {
+                s_TimedOutClients.push_back(steamId);
+                return;
+            }
+            return reply(info.lockedAddons);
+        }
+
+        info.newConnection = false;
+        info.allowedAddon.clear();
+
         const auto now  = Plat_FloatTime();
         const auto idle = now - info.lastActiveTime;
 
@@ -634,12 +856,14 @@ BeginStaticHookScope(ReplyConnection)
         }
         info.lastActiveTime = now;
 
-        QueryClientAddons(steamId, info);
+        QueryClientAddons(pClient, info);
 
         const auto allAddons = GetClientAddons(steamId);
         if (allAddons.empty())
         {
             info.currentPendingAddon.clear();
+            LockConnection(info, {}, false);
+            info.mounted = SplitAddons(pServer->GetAddonName());
             return ReplyConnection(pServer, pClient);
         }
 
@@ -655,50 +879,55 @@ BeginStaticHookScope(ReplyConnection)
             // restart the timer here, the deferred kick misses a client that is already gone
             // and a stale start time would then time out every later attempt
             info.connecting = false;
+            LockConnection(info, {}, true);
+            info.mounted.clear();
 
             // kicking right now crashes on Windows, defer to the next frame
             s_TimedOutClients.push_back(steamId);
             return;
         }
 
-        for (const auto& addon : allAddons)
+        // the client checks only the first id and mounts the rest as is (a stale vpk mounted, a missing one skipped)
+        std::string allowed;
+        if (!IsDownloaded(info, allAddons[0]))
         {
-            if (std::ranges::find(info.downloadedAddons, addon) == info.downloadedAddons.end())
-            {
-                info.currentPendingAddon = addon;
-                break;
-            }
+            allowed = allAddons[0];
+        }
+        else if (const auto& pending = info.currentPendingAddon;
+                 !pending.empty() && Contains(allAddons, pending) && !IsDownloaded(info, pending)
+                 && !Contains(info.reverify, pending) && !Contains(info.unverified, pending))
+        {
+            if (s_flClientTimeout <= 0 || now - info.redirectTime < s_flClientTimeout)
+                allowed = pending;
+            else
+                LogInfo("[Addons] %llu came back %.1fs after the redirect to %s, over the %.1fs timeout, not accepting it",
+                        steamId, now - info.redirectTime, pending.c_str(), s_flClientTimeout);
         }
 
         std::vector<std::string> clientAddons;
         for (const auto& addon : allAddons)
         {
-            if (std::ranges::find(info.downloadedAddons, addon) != info.downloadedAddons.end()
-                || addon == info.currentPendingAddon)
-            {
+            if (IsDownloaded(info, addon) || addon == allowed)
                 clientAddons.push_back(addon);
-            }
         }
 
-        if (clientAddons.empty())
-            return ReplyConnection(pServer, pClient);
-
-        const std::string originalAddons = pServer->GetAddonName() ? pServer->GetAddonName() : "";
-
-        pServer->SetAddonName(StringJoin(clientAddons, ",").c_str());
-
         if (s_bDebug)
-            LOG("ReplyConnection -> Steam=%llu Addons=[%s] (original=[%s])", steamId, pServer->GetAddonName(), originalAddons.c_str());
+        {
+            LOG("ReplyConnection -> Steam=%llu Addons=[%s] allowed=%s (original=[%s])",
+                steamId, StringJoin(clientAddons, ",").c_str(), allowed.c_str(), pServer->GetAddonName() ? pServer->GetAddonName() : "");
+        }
 
-        ReplyConnection(pServer, pClient);
+        info.allowedAddon = allowed;
+        info.mounted      = clientAddons;
+        LockConnection(info, clientAddons, false);
 
-        pServer->SetAddonName(originalAddons.c_str());
+        reply(clientAddons);
     }
 }
 
 BeginStaticHookScope(ScriptGetAddon)
 {
-    // level resource loading takes the first id of the addon list as the map's addon, keep it the workshop map
+    // returns the first id of the engine's mounted addon list, workshop save data is read and written under it, keep it the workshop map
     // the old level's scripts still run (and save their data) between the host state request and the next level, so
     // this follows the loaded level instead of the requested one (MAM 3e04eff)
     DeclareStaticDetourHook(ScriptGetAddon, uint64_t, ())
@@ -711,35 +940,38 @@ BeginStaticHookScope(ScriptGetAddon)
     }
 }
 
-static void OnClientConnectPre(PlayerSlot_t /*slot*/, const char* /*name*/, SteamId_t steamId, bool bot)
+static void OnClientConnectPre(PlayerSlot_t slot, const char* /*name*/, SteamId_t steamId, bool bot)
 {
     if (bot || !g_AddonManager.IsActive())
         return;
 
-    auto&      info = s_ClientInfos[steamId];
-    const auto now  = Plat_FloatTime();
+    auto& info = s_ClientInfos[steamId];
 
     info.connecting = false;
 
-    // reconnected within the timeout -> the pending addon was downloaded
-    if (!info.currentPendingAddon.empty())
+    // an in-place map change never replies to the connection again
+    if (info.inPlaceChanged)
     {
-        if ((now - info.lastActiveTime) < s_flClientTimeout)
-        {
-            if (std::ranges::find(info.downloadedAddons, info.currentPendingAddon) == info.downloadedAddons.end())
-                info.downloadedAddons.push_back(info.currentPendingAddon);
+        const auto pClient = sv->GetClient(slot);
+        AssertPtr(pClient);
 
-            if (s_bDebug)
-                LOG("ClientConnect -> %llu connected within the interval with the pending addon %s", steamId, info.currentPendingAddon.c_str());
-        }
-        else if (s_bDebug)
-        {
-            LOG("ClientConnect -> %llu reconnected after the timeout, %s is not marked as downloaded", steamId, info.currentPendingAddon.c_str());
-        }
-        info.currentPendingAddon.clear();
+        QueryClientAddons(pClient, info);
+        info.inPlaceChanged = false;
     }
 
-    info.lastActiveTime = now;
+    // marked or reset after the connection was locked, left for the next reconnect or map change to verify
+    if (!info.allowedAddon.empty() && !Contains(info.reverify, info.allowedAddon) && !Contains(info.unverified, info.allowedAddon))
+    {
+        AppendUnique(info.downloadedAddons, info.allowedAddon);
+
+        if (s_bDebug)
+            LOG("ClientConnect -> %llu connected with the allowed addon %s", steamId, info.allowedAddon.c_str());
+    }
+
+    info.allowedAddon.clear();
+    info.currentPendingAddon.clear();
+
+    info.lastActiveTime = Plat_FloatTime();
 }
 
 static void OnClientDisconnectPost(PlayerSlot_t /*slot*/, int32_t /*reason*/, const char* /*name*/, SteamId_t steamId)

@@ -22,6 +22,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Extensions.Logging;
 using Sharp.Core.Bridges.Natives;
+using Sharp.Core.Objects;
 using Sharp.Shared.Listeners;
 using Sharp.Shared.Managers;
 using Sharp.Shared.Types;
@@ -54,7 +55,7 @@ internal class AddonManager : ICoreAddonManager
     public IReadOnlyList<ulong> GetAddons()
         => Game.AddonGetAddons().AsSpan().ToArray();
 
-    public unsafe bool SetAddons(IReadOnlyList<ulong> addons)
+    public unsafe void SetAddons(IReadOnlyList<ulong> addons)
     {
         var array = addons.ToArray();
 
@@ -62,18 +63,26 @@ internal class AddonManager : ICoreAddonManager
         {
             Game.AddonSetAddons(ptr, array.Length);
         }
-
-        return true;
     }
 
-    public void ResetClientCache(SteamID steamId = default)
-        => Game.AddonResetClientCache(steamId);
+    public void ResetClientCache()
+        => Game.AddonResetClientCache(0);
+
+    public void ResetClientCache(SteamID steamId)
+    {
+        ArgumentOutOfRangeException.ThrowIfZero(steamId.AsPrimitive(), nameof(steamId));
+
+        Game.AddonResetClientCache(steamId);
+    }
 
     public bool RefreshClient(SteamID steamId, bool resetCache = true)
         => Game.AddonRefreshClient(steamId, resetCache);
 
     public bool UpdateAddon(ulong addon, bool reloadMap = false)
         => Game.AddonUpdateAddon(addon, reloadMap);
+
+    public void MarkAddonUpdated(ulong addon)
+        => Game.AddonMarkAddonUpdated(addon);
 
     public void ReloadMap()
         => Game.AddonReloadMap();
@@ -125,28 +134,35 @@ internal class AddonManager : ICoreAddonManager
         Game.AddonSetClientQueryEnabled(_listeners.Count > 0);
     }
 
-    private void OnClientQueryAddons(SteamID steamId, ref NativeFixedSpan<ulong> addons)
+    private void OnClientQueryAddons(nint ptr, ref NativeFixedSpan<ulong> addons)
     {
+        if (GameClient.Create(ptr) is not { } client)
+        {
+            return;
+        }
+
         _queryBuffer.Clear();
 
         for (var i = 0; i < _listeners.Count; i++)
         {
+            var listener = _listeners[i];
+
             try
             {
-                _listeners[i].OnClientQueryAddons(steamId, _queryBuffer);
+                listener.OnClientQueryAddons(client, _queryBuffer);
             }
             catch (Exception e)
             {
                 _logger.LogError(e,
                                  "An error occurred while calling listener<{s}> {name}",
                                  nameof(OnClientQueryAddons),
-                                 _listeners[i].GetType().Name);
+                                 listener.GetType().Name);
             }
         }
 
         if (_queryBuffer.Count > addons.Length)
         {
-            _logger.LogWarning("Too many client addons for {steamId}, only the first {max} are delivered", steamId, addons.Length);
+            _logger.LogWarning("Too many client addons for {steamId}, only the first {max} are delivered", client.SteamId, addons.Length);
         }
 
         var count = Math.Min(_queryBuffer.Count, addons.Length);

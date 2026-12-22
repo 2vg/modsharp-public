@@ -23,6 +23,8 @@
 #include "hook/network.h"
 #include "manager/AddonManager.h"
 
+#include "CoreCLR/RuntimeProtobufMessage.h"
+
 #include "cstrike/interface/INetChannel.h"
 #include "cstrike/interface/INetwork.h"
 #include "cstrike/interface/IProtobufBinding.h"
@@ -53,16 +55,18 @@ BeginStaticHookScope(HostStateRequest)
 
 BeginMemberHookScope(INetChannel)
 {
-    DeclareMemberDetourHook(SendNetMessage, bool, (INetChannel * pNetChannel, CNetMessagePB<CNETMsg_SignonState> * pData, int a4))
+    DeclareMemberDetourHook(SendNetMessage, bool, (INetChannel * pNetChannel, CNetMessage * pMessage, int a4))
     {
         if (!s_bBypassNetMessageHook && g_AddonManager.IsActive())
         {
-            const auto pInfo = pData->GetNetMessage()->GetNetMessageInfo();
-            if (pInfo->m_MessageId == NET_MESSAGE_ID_SIGNON)
-                AddonsOnSignonStateNetMessagePre(pNetChannel, pData);
+            const auto pInfo = pMessage->GetNetMessage()->GetNetMessageInfo();
+            // a managed message (CSharpNetworkDataWrapper) is no protobuf, and engine 20261217 resends a clone of it
+            // from the delayed queue (client+0x61 == 1) after the bypass was reset
+            if (pInfo->m_MessageId == NET_MESSAGE_ID_SIGNON && dynamic_cast<CSharpNetworkDataWrapper*>(pMessage) == nullptr)
+                AddonsOnSignonStateNetMessagePre(pNetChannel, pMessage->ToPB<CNETMsg_SignonState>());
         }
 
-        return SendNetMessage(pNetChannel, pData, a4);
+        return SendNetMessage(pNetChannel, pMessage, a4);
     }
 }
 

@@ -51,6 +51,16 @@ bool ISteamApiProxy::GetConnectionSteamId(uint32_t hConnection, SteamId_t* pStea
     return true;
 }
 
+bool ISteamApiProxy::IsItemInstalled(uint64_t nPublishedFileId) const
+{
+    return (GetItemState(nPublishedFileId) & k_EItemStateInstalled) != 0;
+}
+
+bool ISteamApiProxy::IsLegacyItem(uint64_t nPublishedFileId) const
+{
+    return (GetItemState(nPublishedFileId) & k_EItemStateLegacyItem) != 0;
+}
+
 bool ISteamApiProxy::IsAvailable()
 {
     return m_pSteamServer && m_pSteamUGC;

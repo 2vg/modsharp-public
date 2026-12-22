@@ -3,7 +3,7 @@
     <PropertyGroup>
         <AssemblyName>AddonManager</AssemblyName>
         <RootNamespace>Sharp.Modules.AddonManager</RootNamespace>
-        <Description>Addon Manager Module for ModSharp, a MultiAddonManager equivalent.</Description>
+        <Description>Addon Manager Module for ModSharp.</Description>
         <EnableDynamicLoading>true</EnableDynamicLoading>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <BaseOutputPath>../../../.build/Sharp.Modules/AddonManager/</BaseOutputPath>

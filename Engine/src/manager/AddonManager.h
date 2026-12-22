@@ -50,13 +50,16 @@ public:
 
     void ResetClientCache(SteamId_t steamId);
 
-    // Resend the addons to an in-game client (it will reconnect).
-    // resetCache resends every addon, otherwise only the ones it does not have yet.
+    // Redirect an in-game client to the first addon it does not have mounted (it will reconnect), false when there is none.
+    // resetCache also clears its download history, so the addons it has mounted are verified again on its next reconnect.
     bool RefreshClient(SteamId_t steamId, bool resetCache);
 
     // Force a workshop download (update), remounting the addon if it was mounted.
     // reloadMap reloads once every download that asked for it finished, unless all of them failed.
     bool UpdateAddon(uint64_t fileId, bool reloadMap);
+
+    // Connected clients unmount and download the addon again on the next map change, nothing is sent right away.
+    void MarkAddonUpdated(uint64_t fileId);
 
     void SetOptions(double clientTimeout, double connectionTimeout, double cacheDuration, bool debug);
 
@@ -64,7 +67,7 @@ public:
     const std::string& GetWorkshopMap() const;
     bool               IsOfficialWorkshopMap() const;
 
-    // Reload the current map, through host_workshop_map when it is a workshop map.
+    // Reload the current map, a workshop map through ds_workshop_changelevel when the server has it, otherwise host_workshop_map.
     void ReloadMap();
 
 private:

@@ -48,6 +48,8 @@ public:
     }
 
     [[nodiscard]] bool GetConnectionSteamId(uint32_t hConnection, SteamId_t* pSteamId) const;
+    [[nodiscard]] bool IsItemInstalled(uint64_t nPublishedFileId) const;
+    [[nodiscard]] bool IsLegacyItem(uint64_t nPublishedFileId) const;
 
     [[nodiscard]] virtual bool     IsAvailable();
     virtual void                   SetGameDescription(const char* description) const;

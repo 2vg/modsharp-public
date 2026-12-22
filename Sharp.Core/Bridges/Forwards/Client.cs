@@ -68,7 +68,7 @@ internal static class Client
         string                                            name,
         string                                            value);
 
-    public delegate void DelegateOnClientQueryAddons(SteamID steamId, ref NativeFixedSpan<ulong> addons);
+    public delegate void DelegateOnClientQueryAddons(nint ptr, ref NativeFixedSpan<ulong> addons);
 
     public static event DelegateOnConnectClient?        OnConnectClient;
     public static event DelegateOnClientConnect?        OnClientConnect;
@@ -239,6 +239,6 @@ internal static class Client
     }
 
     [UnmanagedCallersOnly]
-    public static unsafe void OnClientQueryAddonsExport(SteamID steamId, NativeFixedSpan<ulong>* pAddons)
-        => OnClientQueryAddons?.Invoke(steamId, ref *pAddons);
+    public static unsafe void OnClientQueryAddonsExport(nint ptr, NativeFixedSpan<ulong>* pAddons)
+        => OnClientQueryAddons?.Invoke(ptr, ref *pAddons);
 }

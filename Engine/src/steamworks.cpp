@@ -27,7 +27,7 @@
 #include <steamworks/steam_api.h>
 #include <steamworks/steam_gameserver.h>
 
-extern void AddonsOnDownloadItemResult(uint64_t fileId, int eResult);
+extern void AddonsOnDownloadItemResult(uint64_t fileId, bool success, int eResult);
 extern void AddonsOnSteamServersConnected();
 
 class CallbackListener
@@ -57,8 +57,8 @@ public:
 
 static CSteamGameServerAPIContext g_SteamGameServerAPIContext;
 static ISteamApiProxy             g_SteamApiProxy;
-static CallbackListener*          g_pCallbackListener   = nullptr;
-ISteamApiProxy*                   g_pSteamApiProxy      = &g_SteamApiProxy;
+static CallbackListener*          g_pCallbackListener = nullptr;
+ISteamApiProxy*                   g_pSteamApiProxy    = &g_SteamApiProxy;
 
 void InitApiContext()
 {
@@ -112,7 +112,7 @@ void CallbackListener::OnDownloadItemResult(DownloadItemResult_t* pParam)
 {
     const auto id = static_cast<uint64_t>(pParam->m_nPublishedFileId);
 
-    AddonsOnDownloadItemResult(id, pParam->m_eResult);
+    AddonsOnDownloadItemResult(id, pParam->m_eResult == k_EResultOK, pParam->m_eResult);
 
     forwards::OnDownloadItemResult->Invoke(id, pParam->m_eResult);
 }

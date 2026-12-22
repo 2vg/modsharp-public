@@ -19,8 +19,8 @@
 
 using System;
 using System.Globalization;
-using System.Text;
 using System.Runtime.CompilerServices;
+using System.Text;
 using Sharp.Core.Bridges.Natives;
 using Sharp.Core.CStrike;
 using Sharp.Shared.Enums;

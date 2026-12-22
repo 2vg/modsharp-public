@@ -51,9 +51,8 @@ void FixFileSystem()
         "SHADER_SOURCE_ROOT"};
 
     // sharp/assets: server-only files (e.g. an addon extracted by a plugin, delivered to clients as a client-only addon).
-    // added when the folder exists
-    auto       hasReplaceValue = false;
-    auto       assetsPath      = std::string();
+    auto hasReplaceValue = false;
+    auto assetsPath      = std::string();
 
 #ifdef ASSERT_FS_LOG
     g_pFullFileSystem->PrintSearchPaths();

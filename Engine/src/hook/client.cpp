@@ -69,6 +69,7 @@ static uint64_t         s_RandomSeed;
 static uint64_t         s_PlayerSeed[CS_MAX_PLAYERS];
 
 extern void BanSteamIdInternal(uint64_t steamId, int32_t reason);
+extern void AddonsOnClientConnected(SteamId_t steamId);
 
 BeginMemberHookScope(CSource2GameClients)
 {
@@ -157,6 +158,8 @@ BeginMemberHookScope(CSource2GameClients)
 
         if (bFakeClient)
             g_pHookManager->Call_ClientConnect(HookType_Pre, slot, pszName, steamId, bFakeClient);
+        else
+            AddonsOnClientConnected(pClient->GetSteamId());
 
         Connected(pServerGameClient, slot, pszName, steamId, pszNetworkId, pszAddress, bFakeClient);
 
